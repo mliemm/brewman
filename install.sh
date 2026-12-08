@@ -79,6 +79,51 @@ fi
 staging=$(mktemp -d "$apps/.brewman-staging.XXXXXX")
 tar -xzf "$scratch/$archive" -C "$staging"
 [ -x "$staging/Brewman.app/Contents/MacOS/Brewman" ] || { echo 'Release has no Brewman.app' >&2; exit 1; }
+
+# macOS ties every privacy grant to the app's code signature. The release is
+# ad-hoc signed, so its designated requirement is the build's cdhash and each
+# update looks like a new app: Screen Recording, Accessibility and Full Disk
+# Access ask again while System Settings still shows the old toggle on. Signing
+# with a fixed local identity makes the requirement
+# `identifier "app.brewman.desktop" and certificate root = H"..."`, which
+# survives updates. Skipped when no such identity is in the keychain, so the
+# installer behaves as before on a machine without one.
+signing_identity=${BREWMAN_SIGNING_IDENTITY:-T3 Code Local Signing}
+if security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$signing_identity\""; then
+  sign_one() {
+    target=$1
+    entitlements=$staging/entitlements.plist
+    rm -f "$entitlements"
+    set -- --force --sign "$signing_identity"
+    if codesign -d --entitlements :- "$target" >"$entitlements" 2>/dev/null && [ -s "$entitlements" ]; then
+      set -- "$@" --entitlements "$entitlements"
+    fi
+    if codesign -dv "$target" 2>&1 | grep -q 'flags=.*runtime'; then
+      set -- "$@" --options runtime
+    fi
+    codesign "$@" "$target" >/dev/null 2>&1 || { printf 'Could not sign %s\n' "$target" >&2; exit 1; }
+  }
+  # Inside out: nested code first, the bundle last, deepest paths first. The list
+  # goes through a file so the loop runs in this shell and a failure stops the
+  # install.
+  find "$staging/Brewman.app" -mindepth 1 \
+    \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' -o -name '*.bundle' -o -name '*.dylib' \) \
+    2>/dev/null |
+    awk -F/ '{print NF "\t" $0}' | sort -rn | cut -f2- >"$staging/nested.txt"
+  while IFS= read -r nested; do
+    [ -n "$nested" ] || continue
+    sign_one "$nested"
+  done <"$staging/nested.txt"
+  sign_one "$staging/Brewman.app"
+  rm -f "$staging/entitlements.plist" "$staging/nested.txt"
+  codesign --verify --deep --strict "$staging/Brewman.app" >/dev/null 2>&1 ||
+    { echo 'Signature does not verify after signing' >&2; exit 1; }
+  requirement=$(codesign -d -r- "$staging/Brewman.app" 2>&1 | sed -n 's/^#* *designated => //p')
+  case $requirement in
+    *'certificate root = H"'*) ;;
+    *) printf 'Designated requirement is not certificate based: %s\n' "$requirement" >&2; exit 1 ;;
+  esac
+fi
 if [ -d "$target" ]; then
   osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || :
   retired=$(mktemp -d "$apps/.brewman-retired.XXXXXX")
